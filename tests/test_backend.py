@@ -395,3 +395,207 @@ def test_login_redirect_and_state(monkeypatch, tmp_path):
     url = d.get("/api/gmail/connect").json()["auth_url"]
     q = parse_qs(urlparse(url).query)
     assert q["scope"] == ["https://www.googleapis.com/auth/gmail.readonly"] and q["access_type"] == ["offline"]
+
+
+# ----------------------------------------------------------------------- encryption, jobs, deployment
+
+def _set_key(monkeypatch, value):
+    from backend.app import config
+    monkeypatch.setattr(config, "TOKEN_ENCRYPTION_KEY", value)
+
+
+def test_token_encryption(monkeypatch):
+    from backend.app.services import crypto
+    import pytest
+    secret = json.dumps({"refresh_token": "1//super-secret", "token": "ya29.x"})
+
+    _set_key(monkeypatch, "")
+    assert crypto.encrypt(secret) == secret and not crypto.enabled()  # dev: no key, stored as-is
+
+    _set_key(monkeypatch, "key-one")
+    stored = crypto.encrypt(secret)
+    assert stored.startswith("enc:v1:") and "super-secret" not in stored and crypto.decrypt(stored) == secret
+    assert crypto.decrypt(secret) == secret  # tokens saved before encryption still readable
+
+    _set_key(monkeypatch, "some-other-key")
+    with pytest.raises(crypto.DecryptionError):
+        crypto.decrypt(stored)
+    _set_key(monkeypatch, "")
+    with pytest.raises(crypto.DecryptionError):
+        crypto.decrypt(stored)
+
+    # rotation: new key first, old key kept for reading, then data is re-encrypted under the new key
+    _set_key(monkeypatch, "key-one")
+    old_data = crypto.encrypt(secret)
+    _set_key(monkeypatch, "key-two,key-one")
+    assert crypto.decrypt(old_data) == secret
+    with SessionLocal() as db:
+        wipe()
+        uid = make_user("alice@gmail.com")
+        db.add(models.EmailAccount(user_id=uid, email="old@gmail.com", credentials_json=old_data))
+        db.add(models.EmailAccount(user_id=uid, email="plain@gmail.com", credentials_json=secret))
+        db.commit()
+        assert crypto.encrypt_existing(db) == 2
+        assert crypto.encrypt_existing(db) == 0  # idempotent
+    _set_key(monkeypatch, "key-two")  # the old key can now be retired
+    with SessionLocal() as db:
+        for acct in db.query(models.EmailAccount).all():
+            assert crypto.decrypt(acct.credentials_json) == secret and acct.credentials_json.startswith("enc:v1:")
+    wipe()
+
+
+def _mail(subject, body, sender="boss@work.com", day_ms="1763337600000"):
+    enc = lambda s: base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+    return {"id": subject, "snippet": body[:40], "internalDate": day_ms, "payload": {
+        "headers": [{"name": "Subject", "value": subject}, {"name": "From", "value": sender}],
+        "mimeType": "text/plain", "body": {"data": enc(body)}}}
+
+
+class _Exec:
+    def __init__(self, v): self.v = v
+    def execute(self): return self.v
+
+
+class FakeGmail:
+    def __init__(self, mails): self.mails = {m["id"]: m for m in mails}
+    def users(self): return self
+    def messages(self): return self
+    def list(self, **kw): return _Exec({"messages": [{"id": k} for k in self.mails]})
+    def get(self, userId, id, format): return _Exec(self.mails[id])
+
+
+def _setup_scan(monkeypatch, mails, key="scan-key"):
+    from backend.app.services import gmail
+    _set_key(monkeypatch, key)
+    wipe()
+    with SessionLocal() as db:
+        db.query(models.ScanJob).delete(); db.commit()
+    c = client_for("alice@gmail.com")
+    uid = c.get("/api/auth/me").json()["id"]
+    with SessionLocal() as db:
+        acct = models.EmailAccount(user_id=uid, email="me@gmail.com", credentials_json="")
+        gmail._write_credentials(acct, json.dumps({"token": "t"}))
+        db.add(acct); db.commit()
+    fake = FakeGmail(mails)
+    monkeypatch.setattr(gmail, "_service_for", lambda db, account: fake)
+    return c, uid
+
+
+def test_scan_job_lifecycle(monkeypatch):
+    from backend.app.services import scan_worker
+    c, uid = _setup_scan(monkeypatch, [
+        _mail("Please submit the report by Friday", "Hi, please submit the report by Friday. Thanks"),
+        _mail("Weekly digest", "Top stories. Click unsubscribe to stop.", sender="newsletter@site.com")])
+    assert c.get("/api/gmail/scan/status").json()["status"] == "idle"
+    assert c.post("/api/gmail/scan").json() == {"status": "queued"}
+    assert c.post("/api/gmail/scan").status_code == 409  # one active scan per user
+    st = c.get("/api/gmail/scan/status").json()
+    assert st["running"] is True and st["status"] == "queued"
+
+    assert scan_worker.run_pending_once() is True and scan_worker.run_pending_once() is False
+    st = c.get("/api/gmail/scan/status").json()
+    assert st["running"] is False and st["status"] == "done" and st["finished_at"]
+    assert (st["total"], st["scanned"], st["new_items"], st["actionable"]) == (2, 2, 2, 1) and st["errors"] == []
+    items = c.get("/api/inbox").json()
+    assert len(items) == 1 and "report" in items[0]["title"].lower()
+
+    # scanning again analyses nothing twice
+    c.post("/api/gmail/scan"); scan_worker.run_pending_once()
+    st = c.get("/api/gmail/scan/status").json()
+    assert (st["total"], st["new_items"]) == (0, 0) and len(c.get("/api/inbox?status=all&include_info=true").json()) == 2
+    wipe()
+
+
+def test_interrupted_scan_resumes(monkeypatch):
+    from datetime import datetime
+    from backend.app import config
+    from backend.app.services import scan_worker
+    c, uid = _setup_scan(monkeypatch, [
+        _mail("Reply to Sam about the invoice", "Please reply to Sam about the invoice"),
+        _mail("Book the venue", "Please book the venue by tomorrow")])
+    with SessionLocal() as db:
+        acct = db.query(models.EmailAccount).one()
+        # The previous run died after saving the first email...
+        db.add(models.InboxItem(user_id=uid, account_id=acct.id, gmail_message_id="Reply to Sam about the invoice",
+                                is_actionable=True, kind="task", title="Reply to Sam", status="pending"))
+        db.add(models.ScanJob(user_id=uid, status="running", attempts=1, days=7, max_results=25, errors=[],
+                              new_items=1, heartbeat_at=datetime.now() - timedelta(seconds=config.JOB_STALE_SECONDS + 60)))
+        # ...and a healthy running job (recent heartbeat) must be left alone
+        db.commit()
+    assert scan_worker.run_pending_once() is True
+    st = c.get("/api/gmail/scan/status").json()
+    assert st["status"] == "done" and st["total"] == 1 and st["new_items"] == 2  # only the missing email was analysed
+    assert len(c.get("/api/inbox").json()) == 2
+    with SessionLocal() as db:
+        assert db.query(models.ScanJob).one().attempts == 2
+        db.query(models.ScanJob).delete()
+        # too many interruptions -> give up instead of looping forever
+        db.add(models.ScanJob(user_id=uid, status="running", attempts=config.JOB_MAX_ATTEMPTS, errors=[],
+                              heartbeat_at=datetime.now() - timedelta(hours=1)))
+        db.commit()
+    assert scan_worker.run_pending_once() is False
+    st = c.get("/api/gmail/scan/status").json()
+    assert st["status"] == "failed" and "interrupted" in st["errors"][0]
+    wipe()
+
+
+def test_fresh_job_is_not_stolen(monkeypatch):
+    from datetime import datetime
+    from backend.app.services import scan_worker
+    c, uid = _setup_scan(monkeypatch, [])
+    with SessionLocal() as db:
+        db.add(models.ScanJob(user_id=uid, status="running", attempts=1, errors=[], heartbeat_at=datetime.now()))
+        db.commit()
+    assert scan_worker.run_pending_once() is False
+    assert c.get("/api/gmail/scan/status").json()["status"] == "running"
+    with SessionLocal() as db:
+        db.query(models.ScanJob).delete(); db.commit()
+    wipe()
+
+
+def test_scan_with_undecryptable_token_reports_error(monkeypatch):
+    from backend.app.services import scan_worker
+    c, uid = _setup_scan(monkeypatch, [])
+    monkeypatch.undo()  # drop the _service_for fake: use the real credential loading
+    _set_key(monkeypatch, "a-different-key")
+    c.post("/api/gmail/scan")
+    scan_worker.run_pending_once()
+    st = c.get("/api/gmail/scan/status").json()
+    assert st["status"] == "done" and "decrypted" in st["errors"][0]
+    assert "decrypted" in c.get("/api/gmail/accounts").json()[0]["last_error"]
+    wipe()
+
+
+def test_production_safety_checks(monkeypatch):
+    from backend.app import config
+    from backend.app.main import _production_checks
+    import pytest
+    monkeypatch.setattr(config, "SESSION_HTTPS_ONLY", True)
+    monkeypatch.setattr(config, "SECRET_KEY", ""); _set_key(monkeypatch, "")
+    monkeypatch.setattr(config, "ALLOWED_EMAILS", [])
+    with pytest.raises(RuntimeError) as err:
+        _production_checks()
+    assert all(name in str(err.value) for name in ("SECRET_KEY", "TOKEN_ENCRYPTION_KEY", "ALLOWED_EMAILS"))
+    monkeypatch.setattr(config, "SECRET_KEY", "s"); _set_key(monkeypatch, "k")
+    monkeypatch.setattr(config, "ALLOWED_EMAILS", ["a@b.com"])
+    _production_checks()  # all set: fine
+
+
+def test_client_secrets_from_env_and_db_url(monkeypatch, tmp_path):
+    from urllib.parse import urlparse, parse_qs
+    from backend.app import config
+    from backend.app.database import normalise_database_url
+    monkeypatch.setattr(config, "GOOGLE_CLIENT_SECRETS", tmp_path / "missing.json")
+    assert TestClient(app).get("/api/auth/login").status_code == 503
+    monkeypatch.setattr(config, "GOOGLE_CLIENT_SECRETS_JSON", "not json")
+    assert TestClient(app).get("/api/auth/login").status_code == 503
+    monkeypatch.setattr(config, "GOOGLE_CLIENT_SECRETS_JSON", json.dumps({"web": {
+        "client_id": "env-cid", "client_secret": "s", "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token"}}))
+    r = TestClient(app).get("/api/auth/login", follow_redirects=False)
+    assert parse_qs(urlparse(r.headers["location"]).query)["client_id"] == ["env-cid"]
+
+    assert normalise_database_url("postgres://u:p@h/db?sslmode=require") == "postgresql+psycopg://u:p@h/db?sslmode=require"
+    assert normalise_database_url("postgresql://u:p@h/db") == "postgresql+psycopg://u:p@h/db"
+    assert normalise_database_url("postgresql+psycopg://u:p@h/db") == "postgresql+psycopg://u:p@h/db"
+    assert normalise_database_url("sqlite:///x.db") == "sqlite:///x.db"

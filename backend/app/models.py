@@ -105,3 +105,28 @@ class InboxItem(Base):
     @property
     def is_duplicate(self) -> bool:
         return self.duplicate_of_task_id is not None or self.duplicate_of_item_id is not None
+
+
+class ScanJob(Base):
+    """A queued/running/finished Gmail scan. Lives in the database so it survives restarts."""
+
+    __tablename__ = "scan_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    account_id = Column(Integer, nullable=True)  # None = all of the user's accounts
+    days = Column(Integer, default=7)
+    max_results = Column(Integer, default=25)
+
+    status = Column(String(20), default="queued", index=True)  # queued | running | done | failed
+    scanned = Column(Integer, default=0)
+    total = Column(Integer, default=0)
+    new_items = Column(Integer, default=0)
+    actionable = Column(Integer, default=0)
+    errors = Column(JSON, nullable=True)
+    attempts = Column(Integer, default=0)
+
+    created_at = Column(DateTime, default=datetime.now)
+    started_at = Column(DateTime, nullable=True)
+    heartbeat_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)

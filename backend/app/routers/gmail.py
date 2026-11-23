@@ -68,11 +68,11 @@ def scan(account_id: int | None = None, days: int = Query(7, ge=1, le=60),
         _own_account(db, user, account_id)
     if db.query(models.EmailAccount).filter_by(user_id=user.id).count() == 0:
         raise HTTPException(status_code=400, detail="Connect a Gmail account first.")
-    if not gmail.start_scan(user.id, account_id, days, max_results):
+    if gmail.enqueue_scan(db, user.id, account_id, days, max_results) is None:
         raise HTTPException(status_code=409, detail="A scan is already running.")
-    return {"status": "started"}
+    return {"status": "queued"}
 
 
 @router.get("/scan/status")
-def scan_status(user: models.User = Depends(auth.current_user)):
-    return gmail.get_state(user.id)
+def scan_status(db: Session = Depends(get_db), user: models.User = Depends(auth.current_user)):
+    return gmail.job_view(gmail.latest_job(db, user.id))

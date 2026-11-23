@@ -14,21 +14,30 @@ class OAuthNotConfigured(Exception):
     pass
 
 
-def client_id() -> str:
+def _client_config() -> dict:
+    if config.GOOGLE_CLIENT_SECRETS_JSON:
+        try:
+            return json.loads(config.GOOGLE_CLIENT_SECRETS_JSON)
+        except ValueError as exc:
+            raise OAuthNotConfigured("GOOGLE_CLIENT_SECRETS_JSON is not valid JSON.") from exc
     if not config.GOOGLE_CLIENT_SECRETS.exists():
         raise OAuthNotConfigured(
             f"Google OAuth client file not found at {config.GOOGLE_CLIENT_SECRETS}. "
             "Create an OAuth client (Web application) in Google Cloud Console and save its JSON there."
         )
-    data = json.loads(config.GOOGLE_CLIENT_SECRETS.read_text())
+    return json.loads(config.GOOGLE_CLIENT_SECRETS.read_text())
+
+
+def client_id() -> str:
+    data = _client_config()
     return (data.get("web") or data.get("installed"))["client_id"]
 
 
 def build_flow(scopes: list[str], redirect_uri: str, state: str | None = None):
     from google_auth_oauthlib.flow import Flow
 
-    client_id()  # raises OAuthNotConfigured with a helpful message if the file is missing
-    return Flow.from_client_secrets_file(
-        str(config.GOOGLE_CLIENT_SECRETS), scopes=scopes, redirect_uri=redirect_uri,
+    client_config = _client_config()  # raises OAuthNotConfigured with a helpful message if missing
+    return Flow.from_client_config(
+        client_config, scopes=scopes, redirect_uri=redirect_uri,
         state=state, autogenerate_code_verifier=True,
     )

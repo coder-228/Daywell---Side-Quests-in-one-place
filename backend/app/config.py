@@ -22,6 +22,8 @@ LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60"))
 LLM_MIN_INTERVAL = float(os.getenv("LLM_MIN_INTERVAL", "0"))
 
 # --- Gmail / Google OAuth ---
+# Alternative to the file, for hosts without file uploads: paste the whole JSON into this variable.
+GOOGLE_CLIENT_SECRETS_JSON = os.getenv("GOOGLE_CLIENT_SECRETS_JSON", "")
 GOOGLE_CLIENT_SECRETS = Path(
     os.getenv("GOOGLE_CLIENT_SECRETS", BASE_DIR / "backend" / "client_secret.json")
 )
@@ -56,3 +58,13 @@ CORS_ORIGINS = [
 ]
 
 NEGLECT_DAYS = int(os.getenv("NEGLECT_DAYS", "7"))
+
+# --- Encryption of stored Gmail tokens ---
+# Any long random string (same generator as SECRET_KEY). Comma-separate several to rotate keys:
+# the first encrypts new data, the others can still decrypt old data. REQUIRED when deployed.
+TOKEN_ENCRYPTION_KEY = os.getenv("TOKEN_ENCRYPTION_KEY", "")
+
+# Background scan worker
+WORKER_POLL_SECONDS = float(os.getenv("WORKER_POLL_SECONDS", "2"))
+JOB_STALE_SECONDS = int(os.getenv("JOB_STALE_SECONDS", "180"))  # a running job with no heartbeat this long is resumed
+JOB_MAX_ATTEMPTS = int(os.getenv("JOB_MAX_ATTEMPTS", "3"))

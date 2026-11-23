@@ -1,0 +1,42 @@
+# Render Blueprint: New + -> Blueprint -> pick this repo. Values marked sync:false are asked for in the dashboard.
+services:
+  - type: web
+    name: daywell
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips "*"
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: SESSION_HTTPS_ONLY
+        value: "true"
+      # Generated once by Render. Copy TOKEN_ENCRYPTION_KEY somewhere safe: without it, stored Gmail tokens
+      # can't be read and every inbox must be reconnected.
+      - key: SECRET_KEY
+        generateValue: true
+      - key: TOKEN_ENCRYPTION_KEY
+        generateValue: true
+      - key: DATABASE_URL          # Neon connection string
+        sync: false
+      - key: ALLOWED_EMAILS        # comma-separated Google emails allowed to sign in
+        sync: false
+      - key: GOOGLE_CLIENT_SECRETS_JSON   # the entire contents of client_secret.json
+        sync: false
+      - key: FRONTEND_URL          # https://<your-service>.onrender.com/app/   (set after the first deploy)
+        sync: false
+      - key: GOOGLE_LOGIN_REDIRECT_URI    # https://<your-service>.onrender.com/api/auth/callback
+        sync: false
+      - key: GOOGLE_REDIRECT_URI          # https://<your-service>.onrender.com/api/gmail/callback
+        sync: false
+      - key: LLM_PROVIDER
+        value: openai
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_MODEL
+        value: llama-3.1-8b-instant
+      - key: LLM_MIN_INTERVAL
+        value: "5"
+      - key: LLM_API_KEY
+        sync: false

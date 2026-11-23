@@ -5,18 +5,46 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
 from backend.app import config
+from backend.app.database import SessionLocal
 from backend.app.migrate import run_migrations
+from backend.app.services import crypto, scan_worker
 from backend.app.routers import ai, analytics, auth, gmail, inbox, tasks
+
+
+def _production_checks() -> None:
+    """When served over https (SESSION_HTTPS_ONLY=true) refuse to start with unsafe settings."""
+    if not config.SESSION_HTTPS_ONLY:
+        if not crypto.enabled():
+            logging.getLogger("daywell").warning(
+                "TOKEN_ENCRYPTION_KEY is not set: Gmail tokens are stored unencrypted. Fine locally, not when deployed.")
+        return
+    problems = []
+    if not config.SECRET_KEY:
+        problems.append("SECRET_KEY")
+    if not crypto.enabled():
+        problems.append("TOKEN_ENCRYPTION_KEY")
+    if not config.ALLOWED_EMAILS:
+        problems.append("ALLOWED_EMAILS")
+    if problems:
+        raise RuntimeError("Refusing to start in production without: " + ", ".join(problems))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _production_checks()
     run_migrations()  # idempotent: creates new tables / columns, keeps your data
+    with SessionLocal() as db:
+        encrypted = crypto.encrypt_existing(db)  # encrypts tokens saved before a key was set
+        if encrypted:
+            logging.getLogger("daywell").info("Encrypted %s stored Gmail token(s).", encrypted)
+    scan_worker.start()
     yield
+    scan_worker.stop()
 
 
 app = FastAPI(
@@ -24,6 +52,8 @@ app = FastAPI(
     description="Your personal AI productivity assistant",
     version="2.0.0",
     lifespan=lifespan,
+    docs_url=None if config.SESSION_HTTPS_ONLY else "/docs",  # no public API docs in production
+    redoc_url=None, openapi_url=None if config.SESSION_HTTPS_ONLY else "/openapi.json",
 )
 
 _secret = config.SECRET_KEY
@@ -66,6 +96,6 @@ if Path(_frontend).exists():
     app.mount("/app", StaticFiles(directory=_frontend, html=True), name="frontend")
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 def home():
-    return {"message": "Welcome to Daywell!", "app": "/app/", "docs": "/docs"}
+    return RedirectResponse("/app/")

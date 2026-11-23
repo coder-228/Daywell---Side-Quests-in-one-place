@@ -3,3 +3,5 @@ backend/client_secret.json
 venv/
 __pycache__/
 *.pyc
+*.db
+.pytest_cache/

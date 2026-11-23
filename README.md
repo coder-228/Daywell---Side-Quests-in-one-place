@@ -35,8 +35,12 @@ If the model is unreachable or rate-limited, Daywell falls back to simple rules 
 4. Download the JSON to `backend/client_secret.json`.
 5. In Daywell: Accounts -> Connect Gmail (repeat per inbox) -> Scan now.
 
-OAuth tokens are stored in the `email_accounts` table. Keep the database private; never commit `.env`
-or `client_secret.json`.
+OAuth tokens are encrypted in the `email_accounts` table when `TOKEN_ENCRYPTION_KEY` is set (existing
+tokens are encrypted on the next start). Scans run as queued jobs in the database, so a restart resumes
+them instead of losing them. Never commit `.env` or `client_secret.json`.
+
+## Deploying
+See `DEPLOY.md` (Render + Neon free tiers).
 
 ## API
 `/docs` lists everything: tasks CRUD, `POST /api/tasks/{id}/breakdown`, `GET /api/ai/recommendation`,
